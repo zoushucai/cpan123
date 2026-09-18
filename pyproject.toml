@@ -1,6 +1,6 @@
 [project]
 name = "cpan123"
-version = "0.2.15"
+version = "0.3.0"
 description = "123云盘的python接口文档(非官方)"
 readme = "README.md"
 authors = [
@@ -10,7 +10,7 @@ requires-python = ">=3.10"
 dependencies = [
     "click>=8.3.0",
     "python-dotenv>=0.9.9",
-    "httpx[http2]>=0.28.1",
+    "niquests>=3.16.0",
     "loguru>=0.7.3",
     "py3-wget>=1.0.13",
     "pydantic>=2.12.4",
@@ -23,7 +23,7 @@ dependencies = [
 cpan123 = "cpan123.cli:cli"
 
 [build-system]
-requires = ["uv_build>=0.9.7,<0.12.0"]
+requires = ["uv_build>=0.9.7,<0.13.0"]
 build-backend = "uv_build"
 
 

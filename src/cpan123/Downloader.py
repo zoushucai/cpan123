@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath
 
 from py3_wget.main import download_file
@@ -135,6 +136,7 @@ class Downloader:
         local_path: str | None = None,
         overwrite: bool = False,
         show_progress: bool = True,
+        max_workers: int = 5,  # 最大并发下载线程数
     ) -> dict:
         """从云端下载整个文件夹到本地
 
@@ -199,71 +201,47 @@ class Downloader:
         results = []
 
         if show_progress:
-            log.info(f"开始下载文件夹: {cloud_path} ({total} 个文件)")
+            log.info(f"开始下载文件夹：{cloud_path} ({total} 个文件)")
 
-        # 逐个下载文件
-        pbar = tqdm(total=total, desc="下载进度", unit="file", disable=not show_progress)
+        # 使用线程池并发下载
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            # 提交所有下载任务
+            future_to_file = {}
+            for file_info in files_to_download:
+                future = executor.submit(self._download_single_file, file_info, save_dir, overwrite, show_progress)
+                future_to_file[future] = file_info
 
-        for file_info in files_to_download:
-            try:
-                # 构建本地路径（保持目录结构）
-                rel_path = file_info["relative_path"]
-                local_file_path = save_dir / rel_path
+            # 收集结果并显示进度
+            pbar = tqdm(total=total, desc="下载进度", unit="file", disable=not show_progress)
 
-                # 确保父目录存在
-                local_file_path.parent.mkdir(parents=True, exist_ok=True)
-
-                # 检查是否需要下载
-                if local_file_path.exists() and not overwrite:
-                    succeeded += 1
-                    results.append({"file": rel_path, "status": "skipped"})
-                    pbar.update(1)
-                    continue
-
-                # 获取下载链接
-                download_url = self.file.download_info(file_info["fileId"]).get("data", {}).get("downloadUrl", "")
-                if not download_url:
+            for future in as_completed(future_to_file):
+                file_info = future_to_file[future]
+                try:
+                    result = future.result()
+                    if result["status"] == "success":
+                        succeeded += 1
+                    else:
+                        failed += 1
+                    results.append(result)
+                except Exception as e:
                     failed += 1
                     results.append(
                         {
-                            "file": rel_path,
+                            "file": file_info.get("relative_path", "unknown"),
                             "status": "failed",
-                            "error": "无法获取下载链接",
+                            "error": str(e),
                         }
                     )
-                    pbar.update(1)
-                    continue
 
-                # 下载文件
-                download_file(
-                    url=download_url,
-                    output_path=str(local_file_path),
-                    md5=file_info["etag"],
-                    verbose=False,
-                    overwrite=overwrite,
-                    max_tries=3,
-                    retry_seconds=1,
-                )
-
-                succeeded += 1
-                results.append({"file": rel_path, "status": "success"})
                 pbar.update(1)
+                pbar.set_postfix_str(f"成功 {succeeded} | 失败 {failed}", refresh=False)
 
-            except Exception as e:
-                failed += 1
-                results.append(
-                    {
-                        "file": file_info.get("relative_path", "unknown"),
-                        "status": "failed",
-                        "error": str(e),
-                    }
-                )
-                pbar.update(1)
+            pbar.close()
 
         pbar.close()
 
         if show_progress:
-            log.info(f"下载完成: 总计 {total} 个文件，成功 {succeeded} 个，失败 {failed} 个")
+            log.info(f"下载完成：总计 {total} 个文件，成功 {succeeded} 个，失败 {failed} 个 (并发线程：{max_workers})")
 
         return {
             "total": total,
@@ -274,6 +252,80 @@ class Downloader:
         }
 
     # ==================== 内部辅助方法 ====================
+
+    def _download_single_file(self, file_info: dict, save_dir: Path, overwrite: bool, show_progress: bool) -> dict:
+        """单个文件下载任务（供线程池调用）
+
+        Args:
+            file_info: 文件信息字典
+            save_dir: 保存目录
+            overwrite: 是否覆盖已存在文件
+            show_progress: 是否显示进度
+
+        Returns:
+            下载结果字典
+        """
+        try:
+            # 构建本地路径（保持目录结构）
+            rel_path = file_info["relative_path"]
+            local_file_path = save_dir / rel_path
+
+            # 确保父目录存在
+            local_file_path.parent.mkdir(parents=True, exist_ok=True)
+
+            # 检查是否需要下载
+            if local_file_path.exists() and not overwrite:
+                if show_progress:
+                    log.info(f"跳过（已存在）: {rel_path}")
+                return {"file": rel_path, "status": "skipped"}
+
+            # 获取下载链接
+            download_url = self.file.download_info(file_info["fileId"]).get("data", {}).get("downloadUrl", "")
+            if not download_url:
+                log.error(f"无法获取下载链接：{rel_path}")
+                return {
+                    "file": rel_path,
+                    "status": "failed",
+                    "error": "无法获取下载链接",
+                }
+
+            # 下载文件
+            if show_progress:
+                log.info(f"下载：{rel_path} ({self._format_size(file_info.get('size', 0))})")
+
+            download_file(
+                url=download_url,
+                output_path=str(local_file_path),
+                md5=file_info["etag"],
+                verbose=False,
+                overwrite=overwrite,
+                max_tries=3,
+                retry_seconds=1,
+            )
+
+            if show_progress:
+                log.info(f"下载完成：{rel_path}")
+
+            return {"file": rel_path, "status": "success"}
+
+        except Exception as e:
+            log.error(f"下载失败：{rel_path} - {e}")
+            return {
+                "file": rel_path,
+                "status": "failed",
+                "error": str(e),
+            }
+
+    def _format_size(self, size: int) -> str:
+        """将字节数转换为人类可读格式"""
+        if size < 1024:
+            return f"{size}B"
+        elif size < 1024 * 1024:
+            return f"{size / 1024:.1f}KB"
+        elif size < 1024 * 1024 * 1024:
+            return f"{size / (1024 * 1024):.1f}MB"
+        else:
+            return f"{size / (1024 * 1024 * 1024):.1f}GB"
 
     def _find_file_by_path(self, cloud_path: PurePosixPath, is_dir: bool = False) -> tuple[int | None, dict | None]:
         """根据云端路径查找文件或文件夹的 ID"""
