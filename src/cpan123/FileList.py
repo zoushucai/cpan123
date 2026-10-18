@@ -3,7 +3,7 @@ import json
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import validate_call
 from ratelimit import limits, sleep_and_retry
@@ -14,6 +14,7 @@ from .File import File
 from .File2 import File2
 from .model.Base import Share123FileModel, UserInfoModel
 from .utils.Logger import log
+from .utils.RateLimiter import RateLimiter
 
 
 class FileList:
@@ -25,6 +26,7 @@ class FileList:
         self.file = File(auth, userinfo)
         self.file2 = File2(auth, userinfo)
         self.downloader = Downloader(auth, userinfo)  # 延迟初始化，避免循环依赖
+        self._create_limiter = RateLimiter()
 
     @sleep_and_retry
     @limits(calls=1, period=1)
@@ -46,11 +48,12 @@ class FileList:
             log.error(f"safe_list_v2 调用失败: {e}")
             raise ValueError("safe_list_v2 调用失败") from e
 
-    @sleep_and_retry
-    @limits(calls=5, period=1)
-    def _safe_create(self, *args, **kwargs) -> dict:
-        """受限速保护的 create 方法，防止超过速率限制"""
+    def _safe_create(self, *args, version: Literal[1, 2] = 2, qps: Literal[5, 10] = 5, **kwargs) -> dict:
+        """按版本创建文件，并使用实例内持续生效的限流额度。"""
         try:
+            if version == 1:
+                return self.file.create(*args, qps=qps, **kwargs)
+            self._create_limiter.wait(qps)
             return self.file2.create(*args, **kwargs)
         except Exception as e:
             log.error(f"safe_create 调用失败: {e}")
@@ -526,38 +529,48 @@ class FileList:
             log.error(f"处理目录 {parent_id} 时发生未预期异常: {e}")
             # 可以选择记录错误但继续处理其他目录
 
+    @validate_call
     def rapid(
         self,
         data: dict,
         current_path: str = "/",
-        duplicate: int = 1,
+        duplicate: Literal[1, 2] = 1,
+        *,
+        version: Literal[1, 2] = 2,
+        qps: Literal[5, 10] = 5,
     ) -> dict:
-        """
-        优化：支持单文件和批量秒传，返回所有结果列表，增强异常处理和日志输出。
+        """通过 MD5 尝试单文件或批量秒传，未命中时不上传文件内容。
 
         Args:
-            data: 包含文件信息的字典或列表
+            data: 单文件字典，或包含 list/data/files 列表的字典。
             current_path: 当前路径（可选）
             duplicate: 文件处理策略(1保留两者,新文件名自动添加后缀,2覆盖原文件)
+            version: 创建文件接口版本，1 使用 V1，2 使用 V2，默认 2。
+            qps: 所选接口的每秒调用上限，只能为 5 或 10，默认 5；本方法的重试也计入额度。
 
         Returns:
             dict: 秒传结果统计 {"results": [...], "success_count": int, "failure_count": int}
         """
-        assert duplicate in (1, 2), "duplicate 参数必须是 1 或 2"
         results = []
         # 支持单文件和批量
         if all(k in data for k in ("etag", "size", "path")):
             # 单文件
-            results = [self._upload_one(data, current_path, duplicate)]
+            results = [self._upload_one(data, current_path, duplicate, version=version, qps=qps)]
         elif "list" in data and isinstance(data["list"], list):
-            results = [self._upload_one(item, current_path, duplicate) for item in data["list"]]
+            results = [
+                self._upload_one(item, current_path, duplicate, version=version, qps=qps) for item in data["list"]
+            ]
         elif "data" in data and isinstance(data["data"], list):
-            results = [self._upload_one(item, current_path, duplicate) for item in data["data"]]
+            results = [
+                self._upload_one(item, current_path, duplicate, version=version, qps=qps) for item in data["data"]
+            ]
         elif "files" in data and isinstance(data["files"], list):
             # 添加别人的123秒传格式
-            results = [self._upload_one(item, current_path, duplicate) for item in data["files"]]
+            results = [
+                self._upload_one(item, current_path, duplicate, version=version, qps=qps) for item in data["files"]
+            ]
         else:
-            raise ValueError("data 格式不正确，需包含 etag/size/path 或 list/data 字段")
+            raise ValueError("data 格式不正确，需包含 etag/size/path 或 list/data/files 字段")
 
         # 返回统计信息
         success_count = sum(1 for r in results if r)
@@ -568,7 +581,15 @@ class FileList:
             "failure_count": failure_count,
         }
 
-    def _upload_one(self, item_data, current_path, duplicate) -> bool:
+    def _upload_one(
+        self,
+        item_data: dict,
+        current_path: str,
+        duplicate: Literal[1, 2],
+        *,
+        version: Literal[1, 2] = 2,
+        qps: Literal[5, 10] = 5,
+    ) -> bool:
         """尝试秒传单个文件，返回是否成功秒传"""
         retries = 3
         delay = 1
@@ -587,11 +608,19 @@ class FileList:
                     etag=str(item.etag),
                     duplicate=duplicate,
                     containDir=True,
+                    version=version,
+                    qps=qps,
                 )
                 code = resjson.get("code")
                 if code == 0:
-                    reuse = bool(resjson.get("data", {}).get("reuse"))
-                    return reuse
+                    result_data = resjson.get("data") or {}
+                    file_id = result_data.get("fileID")
+                    return (
+                        result_data.get("reuse") is True
+                        and isinstance(file_id, int)
+                        and not isinstance(file_id, bool)
+                        and file_id > 0
+                    )
                 # 授权错误或限流
                 if code in (401, 429, 5000, 1) and attempt < retries:
                     time.sleep(delay)

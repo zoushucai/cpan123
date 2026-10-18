@@ -1,12 +1,13 @@
-"""
-v1版本, 不含上传文件等操作, 因为v2版本已经支持上传文件等操作
-"""
+"""V1 文件管理与创建文件接口。"""
+
+from typing import Literal
 
 from pydantic import Field, validate_call
 
 from .Auth import Auth
 from .model.Base import UserInfoModel
 from .utils import API, log
+from .utils.RateLimiter import RateLimiter
 
 
 class File:
@@ -20,6 +21,45 @@ class File:
         """
         self.auth = auth
         self.userinfo = userinfo
+        self._create_limiter = RateLimiter()
+
+    @validate_call
+    def create(
+        self,
+        parentFileID: int = Field(..., ge=0),
+        filename: str = Field(..., min_length=1),
+        etag: str = Field(..., pattern=r"^[0-9a-fA-F]{32}$"),
+        size: int = Field(..., gt=0, le=10 * 1024 * 1024 * 1024),
+        *,
+        duplicate: Literal[1, 2] = 1,
+        containDir: bool = False,
+        qps: Literal[5, 10] = 5,
+    ) -> dict:
+        """创建 V1 上传任务，并尝试通过 MD5 秒传。
+
+        Args:
+            parentFileID: 父目录 ID，根目录为 0。
+            filename: 文件名；containDir 为 True 时可包含云端目录路径。
+            etag: 文件的 32 位十六进制 MD5，需由调用者提供。
+            size: 文件字节数，最大 10GB。
+            duplicate: 同名策略，1 保留两者，2 覆盖原文件。
+            containDir: filename 是否包含目录路径。
+            qps: 当前实例创建文件的每秒调用上限，只能为 5 或 10，默认 5。
+
+        Returns:
+            原始接口响应。code 为 0 且 data.reuse 为 True 时秒传成功，
+            data.fileID 为生成的文件 ID；未命中时返回预上传信息，不继续上传分片。
+        """
+        data = {
+            "parentFileID": parentFileID,
+            "filename": filename,
+            "etag": etag,
+            "size": size,
+            "duplicate": duplicate,
+            "containDir": containDir,
+        }
+        self._create_limiter.wait(qps)
+        return self.auth.request_json("POST", API.FilePath.CREATE, json=data)
 
     @validate_call
     def mkdir(self, name: str, parentID: int, verbose: bool = True) -> dict:

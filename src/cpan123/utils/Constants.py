@@ -29,8 +29,9 @@ class API:
         SHA1_REUSE = API_BASE + "/upload/v2/file/sha1_reuse"
 
     class FilePath:
-        """文件相关接口 V1 版本(不含上传有关的接口, 因为上传接口在File2Path中)"""
+        """文件相关接口 V1 版本，包含创建文件与秒传。"""
 
+        CREATE = API_BASE + "/upload/v1/file/create"
         # POST   域名 + /upload/v1/file/mkdir
         MKDIR = API_BASE + "/upload/v1/file/mkdir"
         # PUT 域名 + /api/v1/file/name
