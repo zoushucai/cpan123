@@ -6,7 +6,6 @@ import time
 from datetime import datetime
 
 import niquests
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from ..model.Base import AuthError
 from ..utils.Constants import API, UA
@@ -43,27 +42,22 @@ class Jwt:
 
     # -------------------- HTTP 客户端 --------------------
     def _create_client(self) -> niquests.Session:
-        """创建 niquests 会话，配置重试机制"""
+        """创建 Niquests 会话，仅为只读请求配置自动重试。"""
         hooks = {"request": [log_request], "response": [log_response]} if self.verbose else None
-        timeout = niquests.Timeout(connect=30.0, read=120.0, write=120.0, pool=30.0)
-
-        # 创建会话并配置重试
-        session = niquests.Session()
-        session.timeout = timeout
-        session.headers.update({"User-Agent": UA})
-
-        # 配置重试策略
-        adapter = niquests.adapters.HTTPAdapter(
-            max_retries=niquests.adapters.Retry(
-                total=3,  # 总重试次数
-                backoff_factor=1,  # 退避因子，每次重试间隔会翻倍
-                status_codes=[429, 500, 502, 503, 504],  # 可重试的 HTTP 状态码
-                allowed_methods=["GET", "POST", "PUT", "DELETE", "PATCH"],  # 可重试的请求方法
-                raise_on_status=False,  # 不立即抛出异常，让调用方处理
-            )
+        retries = niquests.adapters.Retry(
+            total=3,
+            # 连接错误和其他错误不检查 allowed_methods，禁用以避免重复提交写请求。
+            connect=0,
+            other=0,
+            read=3,
+            status=3,
+            backoff_factor=1,
+            status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods={"GET", "HEAD", "OPTIONS"},
+            raise_on_status=False,
         )
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
+        session = niquests.Session(timeout=(30.0, 120.0), retries=retries)
+        session.headers.update({"User-Agent": UA})
 
         if hooks:
             session.hooks.update(hooks)
@@ -164,22 +158,17 @@ class Jwt:
             self.env.set(k, v)
 
     # -------------------- 请求方法 --------------------
-    @retry(
-        retry=retry_if_exception_type((niquests.RequestException, niquests.ConnectionError)),
-        stop=stop_after_attempt(3),  # 最多重试 3 次
-        wait=wait_exponential(multiplier=1, min=2, max=10),  # 指数退避：2s, 4s, 8s
-        reraise=True,
-    )
     def _do_request(self, method: str, url: str, **kwargs) -> niquests.Response:
         try:
             resp = self.session.request(method, url, **kwargs)
             resp.raise_for_status()
             return resp
+        except niquests.HTTPError as e:
+            code = e.response.status_code if e.response is not None else -1
+            raise AuthError(code, f"HTTP 错误：{e}") from e
         except niquests.RequestException as e:
             log.error(f"method: {method}, url: {url}, 网络请求失败：{e}")
             raise AuthError(-1, f"网络错误：{e}") from e
-        except niquests.HTTPStatusError as e:
-            raise AuthError(e.response.status_code, f"HTTP 错误：{e}") from e
 
     # -------------------- Token 自动获取 --------------------
     def _get_token_if_needed(self) -> str:

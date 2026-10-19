@@ -1,6 +1,6 @@
 """V1 文件管理与创建文件接口。"""
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, validate_call
 
@@ -315,6 +315,37 @@ class File:
             "toParentFileID": toParentFileID,
         }
         return self.auth.request_json("POST", API.FilePath.MOVE, json=data)
+
+    @validate_call
+    def copy(
+        self,
+        fileIds: Annotated[list[Annotated[int, Field(gt=0, strict=True)]], Field(min_length=1, max_length=3000)],
+        targetDirId: Annotated[int, Field(ge=0, strict=True)] = 0,
+    ) -> dict:
+        """提交异步批量复制任务，原样返回任务受理结果。
+
+        Args:
+            fileIds: 当前授权可访问的源文件 ID，单级一次最多 3000 个。
+            targetDirId: 目标目录 ID，根目录为 0。
+
+        Returns:
+            原始接口响应。code 为 0 且返回 data.taskId 仅表示任务受理，
+            复制进度需使用 copy_process 查询，不会自动轮询。
+        """
+        data = {"fileIds": fileIds, "targetDirId": targetDirId}
+        return self.auth.request_json("POST", API.FilePath.COPY, json=data)
+
+    @validate_call
+    def copy_process(self, taskId: Annotated[int, Field(gt=0, strict=True)]) -> dict:
+        """查询异步复制任务进度，原样返回状态。
+
+        Args:
+            taskId: copy 返回的复制任务 ID。
+
+        Returns:
+            原始接口响应。data.status 为 0 待处理、1 进行中、2 完成、3 失败。
+        """
+        return self.auth.request_json("GET", API.FilePath.COPY_PROCESS, json={"taskId": taskId})
 
     @validate_call
     def download_info(

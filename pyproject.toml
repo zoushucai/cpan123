@@ -1,6 +1,6 @@
 [project]
 name = "cpan123"
-version = "0.3.1"
+version = "0.3.2"
 description = "123云盘的python接口文档(非官方)"
 readme = "README.md"
 authors = [
@@ -17,6 +17,7 @@ dependencies = [
     "ratelimit>=2.2.1",
     "tenacity>=9.1.2",
     "tqdm>=4.67.1",
+    "httpx>=0.28.1",
 ]
 
 [project.scripts]

@@ -66,6 +66,12 @@ class API:
         # POST 域名 + /api/v1/file/move
         MOVE = API_BASE + "/api/v1/file/move"
 
+        # POST 域名 + /api/v1/file/async/copy。
+        COPY = API_BASE + "/api/v1/file/async/copy"
+
+        # GET 域名 + /api/v1/file/async/copy/process，taskId 放在 JSON 请求体中。
+        COPY_PROCESS = API_BASE + "/api/v1/file/async/copy/process"
+
         # GET 域名 + /api/v1/file/download_info
         DOWNLOAD_INFO = API_BASE + "/api/v1/file/download_info"
 
