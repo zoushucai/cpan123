@@ -12,9 +12,48 @@ from .Auth import Auth
 from .Downloader import Downloader
 from .File import File
 from .File2 import File2
-from .model.Base import Share123FileModel, UserInfoModel
+from .model.Base import AuthError, Share123FileModel, UserInfoModel
 from .utils.Logger import log
 from .utils.RateLimiter import RateLimiter
+
+
+def _remote_parts(path: PurePosixPath) -> tuple[str, ...]:
+    parts = path.parts[1:] if path.is_absolute() else path.parts
+    if ".." in parts:
+        raise ValueError("网盘路径不能包含 ..")
+    return parts
+
+
+def resolve_destination_path(current_path: str, item_path: str, source_path: str | None = None) -> str:
+    """将秒传条目放在指定的 123 云盘目录下。
+
+    Args:
+        current_path: 123 云盘目标目录。
+        item_path: 条目记录中的源文件路径。
+        source_path: 秒传清单记录的源目录，可从绝对条目路径中去掉。
+
+    Returns:
+        123 云盘的绝对文件路径。
+
+    Raises:
+        ValueError: 路径包含上级目录、缺少文件名或超出声明的源目录。
+    """
+    normalized_item = item_path.replace("\\", "/")
+    filename = normalized_item.rsplit("/", 1)[-1]
+    if not filename.strip() or filename == ".":
+        raise ValueError("秒传路径缺少文件名")
+    item = PurePosixPath(normalized_item)
+    item_parts = _remote_parts(item)
+    destination_parts = _remote_parts(PurePosixPath(current_path.replace("\\", "/")))
+    if source_path is not None:
+        source_parts = _remote_parts(PurePosixPath(source_path.replace("\\", "/")))
+        if item.is_absolute():
+            if item_parts[: len(source_parts)] != source_parts:
+                raise ValueError("秒传文件超出清单声明的源目录")
+            item_parts = item_parts[len(source_parts) :]
+    if not item_parts:
+        raise ValueError("秒传路径缺少文件名")
+    return PurePosixPath("/", *destination_parts, *item_parts).as_posix()
 
 
 class FileList:
@@ -542,7 +581,7 @@ class FileList:
         """通过 MD5 尝试单文件或批量秒传，未命中时不上传文件内容。
 
         Args:
-            data: 单文件字典，或包含 list/data/files 列表的字典。
+            data: 单文件字典，或包含 list/data/files 列表及可选 commonPath 的字典。
             current_path: 当前路径（可选）
             duplicate: 文件处理策略(1保留两者,新文件名自动添加后缀,2覆盖原文件)
             version: 创建文件接口版本，1 使用 V1，2 使用 V2，默认 2。
@@ -551,28 +590,24 @@ class FileList:
         Returns:
             dict: 秒传结果统计 {"results": [...], "success_count": int, "failure_count": int}
         """
-        results = []
-        # 支持单文件和批量
-        if all(k in data for k in ("etag", "size", "path")):
-            # 单文件
-            results = [self._upload_one(data, current_path, duplicate, version=version, qps=qps)]
-        elif "list" in data and isinstance(data["list"], list):
-            results = [
-                self._upload_one(item, current_path, duplicate, version=version, qps=qps) for item in data["list"]
-            ]
-        elif "data" in data and isinstance(data["data"], list):
-            results = [
-                self._upload_one(item, current_path, duplicate, version=version, qps=qps) for item in data["data"]
-            ]
-        elif "files" in data and isinstance(data["files"], list):
-            # 添加别人的123秒传格式
-            results = [
-                self._upload_one(item, current_path, duplicate, version=version, qps=qps) for item in data["files"]
-            ]
+        source_path = None
+        if all(key in data for key in ("etag", "size", "path")):
+            items = [data]
         else:
-            raise ValueError("data 格式不正确，需包含 etag/size/path 或 list/data/files 字段")
+            for key in ("list", "data", "files"):
+                items = data.get(key)
+                if isinstance(items, list):
+                    break
+            else:
+                raise ValueError("data 格式不正确，需包含 etag/size/path 或 list/data/files 字段")
+            source_path = data.get("commonPath")
+            if source_path is not None and not isinstance(source_path, str):
+                raise ValueError("commonPath 必须为网盘路径字符串")
 
-        # 返回统计信息
+        results = [
+            self._upload_one(item, current_path, duplicate, version=version, qps=qps, source_path=source_path)
+            for item in items
+        ]
         success_count = sum(1 for r in results if r)
         failure_count = len(results) - success_count
         return {
@@ -580,6 +615,35 @@ class FileList:
             "success_count": success_count,
             "failure_count": failure_count,
         }
+
+    def _create_rapid_task(
+        self,
+        item: Share123FileModel,
+        full_path: str,
+        duplicate: Literal[1, 2],
+        *,
+        version: Literal[1, 2] = 2,
+        qps: Literal[5, 10] = 5,
+    ) -> dict:
+        """提交秒传创建请求，返回最后一次明确的接口响应。"""
+        retries = 0
+        while True:
+            response = self._safe_create(
+                parentFileID=0,
+                filename=full_path,
+                size=int(item.size),
+                etag=str(item.etag),
+                duplicate=duplicate,
+                containDir=True,
+                version=version,
+                qps=qps,
+            )
+            if not isinstance(response, dict):
+                raise TypeError("秒传创建没有返回有效响应")
+            if response.get("code") not in (401, 429, 5000, 1) or retries == 2:
+                return response
+            retries += 1
+            time.sleep(1)
 
     def _upload_one(
         self,
@@ -589,47 +653,26 @@ class FileList:
         *,
         version: Literal[1, 2] = 2,
         qps: Literal[5, 10] = 5,
+        source_path: str | None = None,
     ) -> bool:
-        """尝试秒传单个文件，返回是否成功秒传"""
-        retries = 3
-        delay = 1
-        for attempt in range(1, retries + 1):
-            try:
-                item = Share123FileModel(**item_data)
-                # 路径拼接，确保以 / 开头
-                path = Path(current_path).as_posix()
-                if not path.startswith("/"):
-                    path = "/" + path
-                full_path = (Path(path) / Path(item.path)).as_posix()
-                resjson = self._safe_create(
-                    parentFileID=0,
-                    filename=full_path,
-                    size=int(item.size),
-                    etag=str(item.etag),
-                    duplicate=duplicate,
-                    containDir=True,
-                    version=version,
-                    qps=qps,
-                )
-                code = resjson.get("code")
-                if code == 0:
-                    result_data = resjson.get("data") or {}
-                    file_id = result_data.get("fileID")
-                    return (
-                        result_data.get("reuse") is True
-                        and isinstance(file_id, int)
-                        and not isinstance(file_id, bool)
-                        and file_id > 0
-                    )
-                # 授权错误或限流
-                if code in (401, 429, 5000, 1) and attempt < retries:
-                    time.sleep(delay)
-                    continue
+        """尝试秒传单个文件，只有明确复用且具有有效文件 ID 才算成功。"""
+        try:
+            item = Share123FileModel.model_validate(item_data)
+            full_path = resolve_destination_path(current_path, item.path, source_path)
+            response = self._create_rapid_task(item, full_path, duplicate, version=version, qps=qps)
+            result = response.get("data")
+            if response.get("code") != 0 or not isinstance(result, dict):
                 return False
-            except Exception as e:
-                log.error(f"秒传文件失败: {item_data}, 错误: {e}")
-                return False
-        return False
+            file_id = result.get("fileID")
+            return (
+                result.get("reuse") is True
+                and isinstance(file_id, int)
+                and not isinstance(file_id, bool)
+                and file_id > 0
+            )
+        except (AuthError, TypeError, ValueError) as error:
+            log.error(f"秒传文件失败: {item_data}, 错误: {error}")
+            return False
 
     @validate_call
     def ensure_remote_dir(self, path: str | Path | PurePosixPath, verbose: bool = True) -> int:

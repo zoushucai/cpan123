@@ -1,10 +1,15 @@
 import hashlib
-import math
+import os
+import re
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
+from typing import BinaryIO
+from urllib.parse import urlsplit
 
 from tqdm import tqdm
 
@@ -12,6 +17,73 @@ from .Auth import Auth
 from .File2 import File2
 from .model.Base import UserInfoModel
 from .utils.md5 import calculate_md5, calculate_sha1
+
+
+@dataclass(frozen=True)
+class _PreparedUpload:
+    upload_id: int | str
+    slice_size: int
+    server: str
+
+
+def _prepared_server(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    address = urlsplit(value)
+    host = address.hostname or ""
+    domains = ("123pan.com", "123pan.cn", "123242.com")
+    if not any(host == domain or host.endswith(f".{domain}") for domain in domains):
+        return None
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", host):
+        return None
+    if (
+        address.scheme not in ("http", "https")
+        or address.username is not None
+        or address.port not in (None, 80 if address.scheme == "http" else 443)
+        or address.path not in ("", "/")
+        or address.query
+        or address.fragment
+    ):
+        return None
+    return f"https://{host}"
+
+
+def _parse_preupload(data: object) -> _PreparedUpload:
+    if not isinstance(data, dict) or data.get("reuse") is not False:
+        raise ValueError("缺少明确的 123 秒传未命中结果")
+    upload_id = data.get("preuploadID")
+    if not (
+        type(upload_id) is int and upload_id > 0 or isinstance(upload_id, str) and upload_id.strip() not in ("", "0")
+    ):
+        raise ValueError("缺少有效的预上传 ID")
+    slice_size = data.get("sliceSize")
+    if type(slice_size) is int:
+        real_slice = slice_size
+    elif isinstance(slice_size, str) and re.fullmatch(r"[0-9]+", slice_size):
+        real_slice = int(slice_size)
+    else:
+        raise ValueError("缺少有效的上传分片大小")
+    if real_slice <= 0:
+        raise ValueError("上传分片大小必须大于零")
+    servers = data.get("servers")
+    if isinstance(servers, list):
+        for value in servers:
+            try:
+                server = _prepared_server(value)
+            except ValueError:
+                continue
+            if server is not None:
+                return _PreparedUpload(upload_id, real_slice, server)
+    raise ValueError("缺少有效的 123 上传服务器")
+
+
+def is_valid_preupload(data: object) -> bool:
+    """判断秒传未命中响应是否包含可直接继续的预上传任务。"""
+    try:
+        _parse_preupload(data)
+    except ValueError:
+        return False
+    return True
 
 
 class Uploader:
@@ -136,145 +208,137 @@ class Uploader:
         if not upload_server:
             raise RuntimeError("创建分片任务失败：缺少可用上传域名 servers")
 
-        # 2) 逐片上传
-        total_parts = math.ceil(size / real_slice) if real_slice else 0
-
-        if status_callback:
-            status_callback(
-                {
-                    "stage": "uploading",
-                    "file": str(path),
-                    "name": path.name,
-                    "size": size,
-                    "size_text": size_text,
-                    "uploaded_parts": 0,
-                    "total_parts": total_parts,
-                }
+        with path.open("rb") as stream:
+            return self._upload_prepared_parts(
+                stream,
+                path,
+                size,
+                filename,
+                _PreparedUpload(preuploadID, real_slice, upload_server),
+                show_progress=show_progress,
+                status_callback=status_callback,
+                poll_timeout_sec=poll_timeout_sec,
             )
 
-        if show_progress:
-            with (
-                tqdm(
-                    total=size,
-                    unit="B",
-                    unit_scale=True,
-                    unit_divisor=1024,
-                    desc=f"上传 {filename}",
-                ) as pbar,
-                path.open("rb") as f,
-            ):
-                for part_no in range(1, total_parts + 1):
-                    chunk = f.read(real_slice)
-                    if not chunk:
-                        break
-
-                    # 使用 File2.slice 方法上传分片，传入上传服务器地址
-                    self.file2.slice(
-                        preuploadID=preuploadID,
-                        sliceNo=part_no,
-                        sliceMD5=Uploader.__md5_bytes(chunk),
-                        slice=chunk,
-                        upload_server=upload_server,
-                    )
-
-                    if status_callback:
-                        status_callback(
-                            {
-                                "stage": "uploading",
-                                "file": str(path),
-                                "name": path.name,
-                                "size": size,
-                                "size_text": size_text,
-                                "uploaded_parts": part_no,
-                                "total_parts": total_parts,
-                            }
-                        )
-
-                    # 更新进度条
-                    pbar.update(len(chunk))
-        else:
-            with path.open("rb") as f:
-                for part_no in range(1, total_parts + 1):
-                    chunk = f.read(real_slice)
-                    if not chunk:
-                        break
-
-                    # 使用 File2.slice 方法上传分片，传入上传服务器地址
-                    self.file2.slice(
-                        preuploadID=preuploadID,
-                        sliceNo=part_no,
-                        sliceMD5=Uploader.__md5_bytes(chunk),
-                        slice=chunk,
-                        upload_server=upload_server,
-                    )
-
-                    if status_callback:
-                        status_callback(
-                            {
-                                "stage": "uploading",
-                                "file": str(path),
-                                "name": path.name,
-                                "size": size,
-                                "size_text": size_text,
-                                "uploaded_parts": part_no,
-                                "total_parts": total_parts,
-                            }
-                        )
-
-        # 3) 完成上传（必要时轮询）
-        start = time.time()
-        if status_callback:
-            status_callback(
-                {
-                    "stage": "confirming",
-                    "file": str(path),
-                    "name": path.name,
-                    "size": size,
-                    "size_text": size_text,
-                    "uploaded_parts": total_parts,
-                    "total_parts": total_parts,
-                }
+    def upload_prepared_file(
+        self,
+        file_path: str | Path,
+        data: dict,
+        *,
+        expected_md5: str,
+        expected_size: int,
+        show_progress: bool = True,
+        poll_timeout_sec: int = 300,
+    ) -> dict:
+        """校验本地文件并继续已有的 123 V2 预上传任务。"""
+        task = _parse_preupload(data)
+        if expected_size <= 0 or not re.fullmatch(r"[0-9a-fA-F]{32}", expected_md5):
+            raise ValueError("预期文件大小或整文件 MD5 无效")
+        path = Path(file_path)
+        with path.open("rb") as stream:
+            if os.fstat(stream.fileno()).st_size != expected_size:
+                raise ValueError("下载文件大小与预上传任务不一致")
+            digest = hashlib.md5()
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+            if digest.hexdigest() != expected_md5.lower():
+                raise ValueError("下载文件 MD5 与预上传任务不一致")
+            stream.seek(0)
+            return self._upload_prepared_parts(
+                stream,
+                path,
+                expected_size,
+                path.name,
+                task,
+                show_progress=show_progress,
+                status_callback=None,
+                poll_timeout_sec=poll_timeout_sec,
             )
+
+    def _upload_prepared_parts(
+        self,
+        stream: BinaryIO,
+        path: Path,
+        size: int,
+        filename: str,
+        task: _PreparedUpload,
+        *,
+        show_progress: bool,
+        status_callback: Callable[[dict], None] | None,
+        poll_timeout_sec: int,
+    ) -> dict:
+        """复用同一个预上传 ID 上传各分片并等待确认。"""
+        if task.slice_size <= 0:
+            raise ValueError("上传分片大小必须大于零")
+        total_parts = (size + task.slice_size - 1) // task.slice_size
+        size_text = self._format_size(size)
+
+        def notify(stage: str, uploaded_parts: int) -> None:
+            if status_callback:
+                status_callback(
+                    {
+                        "stage": stage,
+                        "file": str(path),
+                        "name": path.name,
+                        "size": size,
+                        "size_text": size_text,
+                        "uploaded_parts": uploaded_parts,
+                        "total_parts": total_parts,
+                    }
+                )
+
+        notify("uploading", 0)
+        progress = (
+            tqdm(total=size, unit="B", unit_scale=True, unit_divisor=1024, desc=f"上传 {filename}")
+            if show_progress
+            else nullcontext()
+        )
+        with progress as bar:
+            remaining = size
+            for part_no in range(1, total_parts + 1):
+                chunk_size = min(task.slice_size, remaining)
+                chunk = stream.read(chunk_size)
+                if len(chunk) != chunk_size:
+                    raise RuntimeError("本地文件大小在上传过程中发生变化")
+                result = self.file2.slice(
+                    preuploadID=task.upload_id,
+                    sliceNo=part_no,
+                    sliceMD5=Uploader.__md5_bytes(chunk),
+                    slice=chunk,
+                    upload_server=task.server,
+                )
+                code = result.get("code")
+                if type(code) is not int or code != 0:
+                    raise RuntimeError(f"上传分片 {part_no} 失败")
+                remaining -= chunk_size
+                notify("uploading", part_no)
+                if bar is not None:
+                    bar.update(chunk_size)
+
+        start = time.monotonic()
+        notify("confirming", total_parts)
         while True:
             time.sleep(2)
-            done = self.file2.upload_complete(preuploadID=preuploadID)
-
-            # 检查响应状态
-            # code=20103 表示文件正在校验中，需要继续轮询
-            code = done.get("code", 0)
-            if code != 0 and code != 20103:
+            done = self.file2.upload_complete(preuploadID=task.upload_id)
+            code = done.get("code")
+            if code not in (0, 20103):
                 error_msg = done.get("message", "未知错误")
                 raise RuntimeError(f"完成上传失败: {error_msg}")
 
-            d = done.get("data")
-            if d and d.get("completed") and d.get("fileID", 0) != 0:
-                if status_callback:
-                    status_callback(
-                        {
-                            "stage": "done",
-                            "file": str(path),
-                            "name": path.name,
-                            "size": size,
-                            "size_text": size_text,
-                            "uploaded_parts": total_parts,
-                            "total_parts": total_parts,
-                        }
-                    )
-                return d
+            result_data = done.get("data")
+            if code == 0 and isinstance(result_data, dict) and result_data.get("completed") is True:
+                file_id = result_data.get("fileID")
+                if (
+                    type(file_id) is int
+                    and file_id > 0
+                    or isinstance(file_id, str)
+                    and re.fullmatch(r"[1-9][0-9]*", file_id)
+                ):
+                    notify("done", total_parts)
+                    return result_data
 
-            if time.time() - start > poll_timeout_sec:
-                if status_callback:
-                    status_callback(
-                        {
-                            "stage": "timeout",
-                            "file": str(path),
-                            "name": path.name,
-                            "size": size,
-                            "size_text": size_text,
-                            "uploaded_parts": total_parts,
-                            "total_parts": total_parts,
-                        }
-                    )
+            if time.monotonic() - start > poll_timeout_sec:
+                notify("timeout", total_parts)
                 raise TimeoutError("上传完成确认超时")
 
     # ---------------------- 单文件：单步上传 ----------------------
